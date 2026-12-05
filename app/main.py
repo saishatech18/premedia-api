@@ -163,6 +163,15 @@ def ensure_artwork_time_columns():
         conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_complexity_tiers_client_name ON complexity_tiers (client_name)")
         )
+        conn.execute(
+            text("""
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key VARCHAR PRIMARY KEY,
+                    value JSONB NOT NULL,
+                    updated_at TIMESTAMP WITHOUT TIME ZONE DEFAULT NOW()
+                )
+            """)
+        )
 
 
 def seed_roles():
@@ -1053,6 +1062,77 @@ def command_job(
     db.commit()
     db.refresh(job)
     return _serialize_job(job)
+
+
+
+DEFAULT_RBAC_MATRIX = {
+    "admin": ["intake", "allocation", "timeline", "dam", "workspace", "qc", "proofing", "billing", "analytics", "admin"],
+    "project_manager": ["intake", "allocation", "timeline", "dam", "workspace", "qc", "proofing", "billing", "analytics"],
+    "operator_retouching": ["workspace", "timeline", "dam"],
+    "operator_cgi": ["workspace", "timeline", "dam"],
+    "qc": ["qc", "proofing", "timeline", "dam"],
+    "client": ["proofing", "dam"],
+}
+VALID_MODULE_KEYS = {"intake", "allocation", "timeline", "dam", "workspace", "qc", "proofing", "billing", "analytics", "admin"}
+
+
+@api.get("/settings/rbac")
+def get_rbac_matrix(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    row = db.execute(text("SELECT value FROM app_settings WHERE key = 'rbac_matrix'")).fetchone()
+    if row and isinstance(row[0], dict):
+        merged = {**DEFAULT_RBAC_MATRIX}
+        for role_slug, mods in row[0].items():
+            if isinstance(mods, list):
+                merged[role_slug] = [m for m in mods if m in VALID_MODULE_KEYS]
+        if "admin" not in merged.get("admin", []):
+            merged["admin"] = list(dict.fromkeys(merged.get("admin", []) + ["admin"]))
+        return {"matrix": merged}
+    return {"matrix": DEFAULT_RBAC_MATRIX}
+
+
+@api.put("/settings/rbac")
+def update_rbac_matrix(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    role_slug = _get_role_slug(current_user)
+    if role_slug != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can modify the RBAC permission matrix",
+        )
+    raw_matrix = payload.get("matrix") if isinstance(payload, dict) else None
+    if not isinstance(raw_matrix, dict):
+        raise HTTPException(status_code=400, detail="Invalid RBAC matrix payload")
+
+    sanitized = {}
+    for r_slug, mods in raw_matrix.items():
+        if not isinstance(r_slug, str) or not isinstance(mods, list):
+            continue
+        cleaned = [m for m in dict.fromkeys(mods) if m in VALID_MODULE_KEYS]
+        sanitized[r_slug] = cleaned
+
+    # Prevent admin self-lockout from Admin module
+    admin_mods = sanitized.get("admin", list(DEFAULT_RBAC_MATRIX["admin"]))
+    if "admin" not in admin_mods:
+        admin_mods.append("admin")
+    sanitized["admin"] = admin_mods
+
+    import json as _json
+    db.execute(
+        text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('rbac_matrix', CAST(:val AS jsonb), NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        """),
+        {"val": _json.dumps(sanitized)},
+    )
+    db.commit()
+    return {"matrix": sanitized}
 
 
 app.include_router(api)

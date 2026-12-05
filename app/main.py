@@ -487,7 +487,7 @@ def update_user_role(
     user_id: int,
     payload: dict,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(auth.get_current_user),
 ):
     if _get_role_slug(current_user) != "admin":
         raise HTTPException(
@@ -535,7 +535,7 @@ def reset_user_password(
     user_id: int,
     payload: dict,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(auth.get_current_user),
 ):
     if _get_role_slug(current_user) != "admin":
         raise HTTPException(
@@ -572,7 +572,7 @@ def reset_user_password(
 def delete_user_account(
     user_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(auth.get_current_user),
 ):
     if _get_role_slug(current_user) != "admin":
         raise HTTPException(
@@ -1222,7 +1222,7 @@ def _append_admin_audit_log(
 @api.get("/admin/audit-logs")
 def get_admin_audit_logs(
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(auth.get_current_user),
 ):
     row = db.execute(text("SELECT value FROM app_settings WHERE key = 'admin_audit_logs'")).fetchone()
     logs = list(row[0]) if (row and isinstance(row[0], list)) else []
@@ -1243,7 +1243,7 @@ VALID_MODULE_KEYS = {"intake", "allocation", "timeline", "dam", "workspace", "qc
 @api.get("/settings/rbac")
 def get_rbac_matrix(
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(auth.get_current_user),
 ):
     row = db.execute(text("SELECT value FROM app_settings WHERE key = 'rbac_matrix'")).fetchone()
     if row and isinstance(row[0], dict):
@@ -1261,7 +1261,7 @@ def get_rbac_matrix(
 def update_rbac_matrix(
     payload: dict,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(auth.get_current_user),
 ):
     role_slug = _get_role_slug(current_user)
     if role_slug != "admin":

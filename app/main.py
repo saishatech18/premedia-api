@@ -935,7 +935,7 @@ def command_job(
             job.work_started_at = None
 
         explicit_start = data.get("workStartedAt") or data.get("work_started_at")
-        if cmd.commandName in ("QC_REJECT", "CLIENT_REJECT", "REJECT_TO_OPERATOR") or (next_status == models.ArtworkStatus.REWORK and not explicit_start):
+        if cmd.commandName in ("QC_REJECT", "CLIENT_REJECT", "REJECT_TO_OPERATOR", "CLIENT_REQUEST_CHANGES") or (next_status == models.ArtworkStatus.REWORK and not explicit_start):
             job.work_started_at = None
         elif explicit_start:
             job.work_started_at = now_utc
@@ -955,7 +955,7 @@ def command_job(
             )
 
         # Record review feedback on rejection / approval
-        if cmd.commandName in ("CLIENT_REJECT", "QC_REJECT") or (
+        if cmd.commandName in ("CLIENT_REJECT", "QC_REJECT", "CLIENT_REQUEST_CHANGES") or (
             next_status == models.ArtworkStatus.REWORK and incoming_notes
         ):
             _attach_version_feedback(

@@ -312,7 +312,6 @@ def _pause_other_running_jobs_for_actor(db, current_job_id: int, actor_id, actor
         _credit_operator_hours(other, auto_elapsed, actor_email)
         other.work_started_at = None
 
-
 def _record_phase_time(job: models.Artwork, hours_spent: float, seconds_spent: int, actor: str, ended_at: datetime, phase_key: str = "", phase_label: str = ""):
     if hours_spent <= 0 and seconds_spent <= 0:
         return

@@ -290,6 +290,33 @@ def _determine_phase_key_and_label(job: models.Artwork) -> tuple[str, str]:
     return f"production_pass_{initial_count + 1}", f"Studio Pass #{initial_count + 1}"
 
 
+def _pause_other_running_jobs_for_actor(db, current_job_id: int, actor_id, actor_email: str, actor_name: str, now_utc):
+    candidates = (
+        db.query(models.Artwork)
+        .filter(
+            models.Artwork.id != current_job_id,
+            models.Artwork.work_started_at.isnot(None),
+        )
+        .all()
+    )
+    actor_tokens = {t.strip().lower() for t in (actor_email or "", actor_name or "") if t and t.strip()}
+    for other in candidates:
+        assigned_raw = str(other.assigned_to or "").lower()
+        notes_raw = str(other.notes or "").lower()
+        is_same_user = (
+            (actor_id is not None and other.owner_id == actor_id)
+            or any(tok in assigned_raw or tok in notes_raw for tok in actor_tokens)
+        )
+        if not is_same_user:
+            continue
+        auto_elapsed = _compute_shift_hours(other.work_started_at, now_utc)
+        elapsed_sec = int(max(0, (now_utc - other.work_started_at).total_seconds()))
+        _record_phase_time(other, auto_elapsed, elapsed_sec, actor_name or actor_email, now_utc)
+        other.actual_hours = round(float(other.actual_hours or 0.0) + auto_elapsed, 2)
+        _credit_operator_hours(other, auto_elapsed, actor_email)
+        other.work_started_at = None
+
+
 def _record_phase_time(job: models.Artwork, hours_spent: float, seconds_spent: int, actor: str, ended_at: datetime, phase_key: str = "", phase_label: str = ""):
     if hours_spent <= 0 and seconds_spent <= 0:
         return
@@ -916,7 +943,11 @@ def command_job(
     incoming_notes = data.get("notes") if "notes" in data else None
 
     # 3. Handle status transition & zero-button shift timer lifecycle
-    if "status" in data and data["status"]:
+    is_pausing_or_logging = ("session_hours" in data or "sessionHours" in data) or (
+        ("workStartedAt" in data and data.get("workStartedAt") is None)
+        or ("work_started_at" in data and data.get("work_started_at") is None)
+    )
+    if "status" in data and data["status"] and not is_pausing_or_logging:
         next_status = _parse_status(data["status"])
 
         if (
@@ -938,8 +969,10 @@ def command_job(
         if cmd.commandName in ("QC_REJECT", "CLIENT_REJECT", "REJECT_TO_OPERATOR", "CLIENT_REQUEST_CHANGES") or (next_status == models.ArtworkStatus.REWORK and not explicit_start):
             job.work_started_at = None
         elif explicit_start:
+            _pause_other_running_jobs_for_actor(db, job.id, getattr(current_user, 'id', None), actor_email, actor_name, now_utc)
             job.work_started_at = now_utc
         elif next_status == models.ArtworkStatus.ACTIVE and not job.work_started_at:
+            _pause_other_running_jobs_for_actor(db, job.id, getattr(current_user, 'id', None), actor_email, actor_name, now_utc)
             job.work_started_at = now_utc
         elif next_status in (models.ArtworkStatus.QC, models.ArtworkStatus.REVIEW, models.ArtworkStatus.APPROVED, models.ArtworkStatus.NEW):
             job.work_started_at = None

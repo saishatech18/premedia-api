@@ -1,3 +1,4 @@
+from sqlalchemy.orm.attributes import flag_modified
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import re
@@ -310,6 +311,11 @@ def _pause_other_running_jobs_for_actor(db, current_job_id: int, actor_id, actor
         _record_phase_time(other, auto_elapsed, elapsed_sec, actor_name or actor_email or "Studio", now_naive)
         other.actual_hours = round(float(other.actual_hours or 0.0) + auto_elapsed, 2)
         _credit_operator_hours(other, auto_elapsed, actor_email)
+        try:
+            flag_modified(other, "phase_time_logs")
+            flag_modified(other, "operator_time_logs")
+        except Exception:
+            pass
         other.work_started_at = None
 
 def _record_phase_time(job: models.Artwork, hours_spent: float, seconds_spent: int, actor: str, ended_at: datetime, phase_key: str = "", phase_label: str = ""):

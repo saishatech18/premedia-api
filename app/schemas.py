@@ -36,6 +36,7 @@ class UserResponse(BaseModel):
     id: int
     email: str
     full_name: Optional[str] = None
+    is_active: bool = True
     role_id: Optional[int] = None
     role: Optional[RoleResponse] = None
 

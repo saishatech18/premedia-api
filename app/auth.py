@@ -36,6 +36,11 @@ def authenticate_user(db: Session, email: str, password: str) -> Optional[models
         return None
     if not password_hash.verify(password, user.hashed_password):
         return None
+    if getattr(user, "is_active", True) is False:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account has been suspended. Please contact your Administrator.",
+        )
     return user
 
 

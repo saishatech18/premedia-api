@@ -516,10 +516,53 @@ def update_user_role(
     if not role_obj:
         raise HTTPException(status_code=400, detail=f"Unknown role: {new_role_slug}")
 
+    old_role_name = target.role.name if getattr(target, "role", None) else "unassigned"
     target.role_id = role_obj.id
+    _append_admin_audit_log(
+        db,
+        current_user,
+        "USER_ROLE_CHANGED",
+        f"User #{target.id} ({target.email})",
+        f"Changed security role from '{old_role_name}' to '{role_obj.name}'",
+    )
     db.commit()
     db.refresh(target)
     return target
+
+
+@api.patch("/users/{user_id}/password")
+def reset_user_password(
+    user_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if _get_role_slug(current_user) != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can reset user passwords",
+        )
+    target = db.query(models.User).filter(models.User.id == user_id).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    raw_pw = str((payload or {}).get("password") or "")
+    if len(raw_pw) < 8 or len(raw_pw) > 128:
+        raise HTTPException(
+            status_code=400,
+            detail="New password must be between 8 and 128 characters",
+        )
+
+    target.hashed_password = auth.hash_password(raw_pw)
+    _append_admin_audit_log(
+        db,
+        current_user,
+        "USER_PASSWORD_RESET",
+        f"User #{target.id} ({target.email})",
+        f"Administrator reset account password for {target.full_name or target.email}",
+    )
+    db.commit()
+    return {"status": "ok", "userId": target.id}
 
 
 @api.delete(
@@ -544,7 +587,16 @@ def delete_user_account(
     target = db.query(models.User).filter(models.User.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
+    removed_label = f"User #{target.id} ({target.email})"
+    removed_name = target.full_name or target.email
     db.delete(target)
+    _append_admin_audit_log(
+        db,
+        current_user,
+        "USER_ACCOUNT_REMOVED",
+        removed_label,
+        f"Removed system account for {removed_name}",
+    )
     db.commit()
     return None
 
@@ -1135,6 +1187,48 @@ def command_job(
 
 
 
+def _append_admin_audit_log(
+    db: Session,
+    actor_user: models.User,
+    action: str,
+    target_label: str,
+    details: str,
+):
+    import json as _json
+    row = db.execute(text("SELECT value FROM app_settings WHERE key = 'admin_audit_logs'")).fetchone()
+    existing = list(row[0]) if (row and isinstance(row[0], list)) else []
+    actor_name = getattr(actor_user, "full_name", None) or getattr(actor_user, "email", None) or "Administrator"
+    actor_role = _get_role_slug(actor_user) or "admin"
+    entry = {
+        "auditId": f"ADM-{len(existing) + 1:04d}",
+        "timestamp": datetime.utcnow().replace(tzinfo=timezone.utc).isoformat(),
+        "actor": actor_name,
+        "role": actor_role,
+        "action": action,
+        "targetJob": target_label,
+        "details": details,
+    }
+    updated = ([entry] + existing)[:300]
+    db.execute(
+        text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('admin_audit_logs', CAST(:val AS jsonb), NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        """),
+        {"val": _json.dumps(updated)},
+    )
+
+
+@api.get("/admin/audit-logs")
+def get_admin_audit_logs(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    row = db.execute(text("SELECT value FROM app_settings WHERE key = 'admin_audit_logs'")).fetchone()
+    logs = list(row[0]) if (row and isinstance(row[0], list)) else []
+    return {"logs": logs}
+
+
 DEFAULT_RBAC_MATRIX = {
     "admin": ["intake", "allocation", "timeline", "dam", "workspace", "qc", "proofing", "billing", "analytics", "admin"],
     "project_manager": ["intake", "allocation", "timeline", "dam", "workspace", "qc", "proofing", "billing", "analytics"],
@@ -1200,6 +1294,13 @@ def update_rbac_matrix(
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
         """),
         {"val": _json.dumps(sanitized)},
+    )
+    _append_admin_audit_log(
+        db,
+        current_user,
+        "RBAC_MATRIX_UPDATED",
+        "RBAC Security Matrix",
+        "Updated module tab access permissions across system roles",
     )
     db.commit()
     return {"matrix": sanitized}

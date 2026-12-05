@@ -101,6 +101,7 @@ class Artwork(Base):
     actual_hours = Column(Float, default=0.0, nullable=True)
     work_started_at = Column(DateTime, nullable=True)
     operator_time_logs = Column(JSON, default=dict, nullable=True)
+    phase_time_logs = Column(JSON, default=list, nullable=True)
     version_history = Column(JSON, default=list, nullable=True)
     pins = Column(JSON, default=list, nullable=True)
     billing_currency = Column(String, default="INR", nullable=True)

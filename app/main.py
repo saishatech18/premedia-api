@@ -135,6 +135,9 @@ def ensure_artwork_time_columns():
             text("ALTER TABLE artworks ADD COLUMN IF NOT EXISTS operator_time_logs JSONB DEFAULT '{}'::jsonb")
         )
         conn.execute(
+            text("ALTER TABLE artworks ADD COLUMN IF NOT EXISTS phase_time_logs JSONB DEFAULT '[]'::jsonb")
+        )
+        conn.execute(
             text("ALTER TABLE artworks ADD COLUMN IF NOT EXISTS version_history JSONB DEFAULT '[]'::jsonb")
         )
         conn.execute(
@@ -270,6 +273,43 @@ def _credit_operator_hours(job: models.Artwork, session_hours: float, actor_key:
         job.operator_time_logs = logs
 
 
+
+def _determine_phase_key_and_label(job: models.Artwork) -> tuple[str, str]:
+    logs = list(getattr(job, "phase_time_logs", None) or [])
+    st = job.status.value if hasattr(job.status, "value") else str(job.status)
+    if st == "rework":
+        rework_count = sum(1 for entry in logs if str(entry.get("phaseKey", "")).startswith("rework")) + 1
+        return f"rework_{rework_count}", f"Rework Pass #{rework_count}"
+    if st == "qc":
+        return "qc_inspection", "QC Inspection"
+    if st == "review":
+        return "client_proofing", "Client Proofing"
+    initial_count = sum(1 for entry in logs if str(entry.get("phaseKey", "")).startswith("initial_production"))
+    if initial_count == 0:
+        return "initial_production", "1st Job Production (Initial)"
+    return f"production_pass_{initial_count + 1}", f"Studio Pass #{initial_count + 1}"
+
+
+def _record_phase_time(job: models.Artwork, hours_spent: float, seconds_spent: int, actor: str, ended_at: datetime, phase_key: str = "", phase_label: str = ""):
+    if hours_spent <= 0 and seconds_spent <= 0:
+        return
+    logs = list(getattr(job, "phase_time_logs", None) or [])
+    if not phase_key or not phase_label:
+        phase_key, phase_label = _determine_phase_key_and_label(job)
+    started_iso = job.work_started_at.isoformat() + "Z" if getattr(job, "work_started_at", None) else None
+    logs.append({
+        "id": f"phase-{len(logs) + 1}-{int(ended_at.timestamp())}",
+        "phaseKey": phase_key,
+        "phaseLabel": phase_label,
+        "hours": round(float(hours_spent), 4),
+        "seconds": int(max(seconds_spent, round(float(hours_spent) * 3600))),
+        "actor": actor or job.assigned_to or "Operator",
+        "startedAt": started_iso,
+        "endedAt": ended_at.isoformat() + "Z",
+    })
+    job.phase_time_logs = logs
+
+
 def _get_version_history(job: models.Artwork) -> list:
     raw = getattr(job, "version_history", None)
     if isinstance(raw, list) and len(raw) > 0:
@@ -375,6 +415,10 @@ def _serialize_job(job: models.Artwork) -> dict:
     data["effectiveActualHours"] = round(banked_hours + live_session_hours, 2)
     data["workStartedAt"] = job.work_started_at.isoformat() + "Z" if job.work_started_at else None
     data["operatorTimeLogs"] = job.operator_time_logs or {}
+    data["phaseTimeLogs"] = getattr(job, "phase_time_logs", None) or []
+    p_key, p_lbl = _determine_phase_key_and_label(job)
+    data["activePhaseKey"] = p_key
+    data["activePhaseLabel"] = p_lbl
     data["versionHistory"] = versions
     data["currentVersion"] = len(versions) if versions else 1
     data["pins"] = pins_list
@@ -854,9 +898,11 @@ def command_job(
     if "session_hours" in data or "sessionHours" in data:
         raw_session = data.get("session_hours") if "session_hours" in data else data.get("sessionHours")
         session_hrs = max(0.0, float(raw_session or 0.0))
+        elapsed_sec = int((now_utc - job.work_started_at).total_seconds()) if job.work_started_at else int(round(session_hrs * 3600))
+        _record_phase_time(job, session_hrs, max(0, elapsed_sec), actor_name or actor_email, now_utc)
         job.actual_hours = round(float(job.actual_hours or 0.0) + session_hrs, 2)
         _credit_operator_hours(job, session_hrs, actor_email)
-        job.work_started_at = now_utc if job.status in (models.ArtworkStatus.ACTIVE, models.ArtworkStatus.REWORK) else None
+        job.work_started_at = None
     elif "actual_hours" in data or "actualHours" in data:
         raw_total = data.get("actual_hours") if "actual_hours" in data else data.get("actualHours")
         new_total = max(0.0, float(raw_total or 0.0))
@@ -882,13 +928,19 @@ def command_job(
             and "actualHours" not in data
         ):
             auto_elapsed = _compute_shift_hours(job.work_started_at, now_utc)
+            elapsed_sec = int(max(0, (now_utc - job.work_started_at).total_seconds()))
+            _record_phase_time(job, auto_elapsed, elapsed_sec, actor_name or actor_email, now_utc)
             job.actual_hours = round(float(job.actual_hours or 0.0) + auto_elapsed, 2)
             _credit_operator_hours(job, auto_elapsed, actor_email)
             job.work_started_at = None
 
-        if next_status in (models.ArtworkStatus.ACTIVE, models.ArtworkStatus.REWORK):
-            if not job.work_started_at:
-                job.work_started_at = now_utc
+        explicit_start = data.get("workStartedAt") or data.get("work_started_at")
+        if cmd.commandName in ("QC_REJECT", "CLIENT_REJECT", "REJECT_TO_OPERATOR") or (next_status == models.ArtworkStatus.REWORK and not explicit_start):
+            job.work_started_at = None
+        elif explicit_start:
+            job.work_started_at = now_utc
+        elif next_status == models.ArtworkStatus.ACTIVE and not job.work_started_at:
+            job.work_started_at = now_utc
         elif next_status in (models.ArtworkStatus.QC, models.ArtworkStatus.REVIEW, models.ArtworkStatus.APPROVED, models.ArtworkStatus.NEW):
             job.work_started_at = None
 

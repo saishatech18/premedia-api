@@ -299,19 +299,15 @@ def _pause_other_running_jobs_for_actor(db, current_job_id: int, actor_id, actor
         )
         .all()
     )
-    actor_tokens = {t.strip().lower() for t in (actor_email or "", actor_name or "") if t and t.strip()}
+    now_naive = now_utc.replace(tzinfo=None) if getattr(now_utc, "tzinfo", None) else now_utc
     for other in candidates:
-        assigned_raw = str(other.assigned_to or "").lower()
-        notes_raw = str(other.notes or "").lower()
-        is_same_user = (
-            (actor_id is not None and other.owner_id == actor_id)
-            or any(tok in assigned_raw or tok in notes_raw for tok in actor_tokens)
-        )
-        if not is_same_user:
+        ws = other.work_started_at
+        if ws is None:
             continue
-        auto_elapsed = _compute_shift_hours(other.work_started_at, now_utc)
-        elapsed_sec = int(max(0, (now_utc - other.work_started_at).total_seconds()))
-        _record_phase_time(other, auto_elapsed, elapsed_sec, actor_name or actor_email, now_utc)
+        ws_naive = ws.replace(tzinfo=None) if getattr(ws, "tzinfo", None) else ws
+        elapsed_sec = int(max(0, (now_naive - ws_naive).total_seconds()))
+        auto_elapsed = round(max(0.01, elapsed_sec / 3600.0), 2) if elapsed_sec > 0 else 0.0
+        _record_phase_time(other, auto_elapsed, elapsed_sec, actor_name or actor_email or "Studio", now_naive)
         other.actual_hours = round(float(other.actual_hours or 0.0) + auto_elapsed, 2)
         _credit_operator_hours(other, auto_elapsed, actor_email)
         other.work_started_at = None
@@ -969,10 +965,8 @@ def command_job(
         if cmd.commandName in ("QC_REJECT", "CLIENT_REJECT", "REJECT_TO_OPERATOR", "CLIENT_REQUEST_CHANGES") or (next_status == models.ArtworkStatus.REWORK and not explicit_start):
             job.work_started_at = None
         elif explicit_start:
-            _pause_other_running_jobs_for_actor(db, job.id, getattr(current_user, 'id', None), actor_email, actor_name, now_utc)
             job.work_started_at = now_utc
         elif next_status == models.ArtworkStatus.ACTIVE and not job.work_started_at and not is_pausing_or_logging:
-            _pause_other_running_jobs_for_actor(db, job.id, getattr(current_user, 'id', None), actor_email, actor_name, now_utc)
             job.work_started_at = now_utc
         elif next_status in (models.ArtworkStatus.QC, models.ArtworkStatus.REVIEW, models.ArtworkStatus.APPROVED, models.ArtworkStatus.NEW):
             job.work_started_at = None

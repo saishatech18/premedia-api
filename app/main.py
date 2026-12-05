@@ -164,6 +164,9 @@ def ensure_artwork_time_columns():
             text("CREATE INDEX IF NOT EXISTS ix_complexity_tiers_client_name ON complexity_tiers (client_name)")
         )
         conn.execute(
+            text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE NOT NULL")
+        )
+        conn.execute(
             text("""
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key VARCHAR PRIMARY KEY,
@@ -565,41 +568,54 @@ def reset_user_password(
     return {"status": "ok", "userId": target.id}
 
 
-@api.delete(
-    "/users/{user_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
+@api.patch(
+    "/users/{user_id}/status",
+    response_model=schemas.UserResponse,
 )
-def delete_user_account(
+def toggle_user_suspension(
     user_id: int,
+    payload: dict,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(auth.get_current_user),
 ):
     if _get_role_slug(current_user) != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only administrators can delete user accounts",
-        )
-    if user_id == current_user.id:
-        raise HTTPException(
-            status_code=400,
-            detail="You cannot delete your own active Administrator account",
+            detail="Only administrators can suspend or reactivate user accounts",
         )
     target = db.query(models.User).filter(models.User.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    removed_label = f"User #{target.id} ({target.email})"
-    removed_name = target.full_name or target.email
-    db.delete(target)
+
+    if "is_active" not in (payload or {}) and "isActive" not in (payload or {}):
+        raise HTTPException(status_code=400, detail="is_active boolean flag is required")
+
+    raw_flag = payload.get("is_active") if "is_active" in payload else payload.get("isActive")
+    next_active = bool(raw_flag)
+
+    if target.id == current_user.id and not next_active:
+        raise HTTPException(
+            status_code=400,
+            detail="You cannot suspend your own active administrator account",
+        )
+
+    target.is_active = next_active
+    action_code = "USER_REACTIVATED" if next_active else "USER_SUSPENDED"
+    detail_msg = (
+        f"Reactivated system account for {target.full_name or target.email}"
+        if next_active
+        else f"Suspended system account for {target.full_name or target.email} (audit trail preserved)"
+    )
     _append_admin_audit_log(
         db,
         current_user,
-        "USER_ACCOUNT_REMOVED",
-        removed_label,
-        f"Removed system account for {removed_name}",
+        action_code,
+        f"User #{target.id} ({target.email})",
+        detail_msg,
     )
     db.commit()
-    return None
-
+    db.refresh(target)
+    return target
 
 @api.post(
     "/users",

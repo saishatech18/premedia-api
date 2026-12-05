@@ -947,7 +947,7 @@ def command_job(
         ("workStartedAt" in data and data.get("workStartedAt") is None)
         or ("work_started_at" in data and data.get("work_started_at") is None)
     )
-    if "status" in data and data["status"] and not is_pausing_or_logging:
+    if "status" in data and data["status"]:
         next_status = _parse_status(data["status"])
 
         if (
@@ -971,7 +971,7 @@ def command_job(
         elif explicit_start:
             _pause_other_running_jobs_for_actor(db, job.id, getattr(current_user, 'id', None), actor_email, actor_name, now_utc)
             job.work_started_at = now_utc
-        elif next_status == models.ArtworkStatus.ACTIVE and not job.work_started_at:
+        elif next_status == models.ArtworkStatus.ACTIVE and not job.work_started_at and not is_pausing_or_logging:
             _pause_other_running_jobs_for_actor(db, job.id, getattr(current_user, 'id', None), actor_email, actor_name, now_utc)
             job.work_started_at = now_utc
         elif next_status in (models.ArtworkStatus.QC, models.ArtworkStatus.REVIEW, models.ArtworkStatus.APPROVED, models.ArtworkStatus.NEW):
@@ -1039,6 +1039,17 @@ def command_job(
         job.assigned_to = data["assignedTo"]
     if "priority" in data and data["priority"]:
         job.priority = data["priority"]
+
+    # Commit-boundary invariant: if this job is now running, pause & log every other running job in DB
+    if job.work_started_at is not None:
+        _pause_other_running_jobs_for_actor(
+            db,
+            job.id,
+            getattr(current_user, 'id', None),
+            actor_email,
+            actor_name,
+            now_utc,
+        )
 
     db.commit()
     db.refresh(job)

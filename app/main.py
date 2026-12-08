@@ -213,7 +213,14 @@ async def lifespan(app: FastAPI):
     yield
 
 
+from fastapi import File, UploadFile
+from fastapi.staticfiles import StaticFiles
+
 app = FastAPI(title="Premedia Hub API", lifespan=lifespan)
+
+UPLOADS_DIR = Path(os.getenv("UPLOADS_DIR", "/tmp/premedia_uploads"))
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
 
 app.add_middleware(
     CORSMiddleware,
@@ -1740,6 +1747,180 @@ def submit_public_proof_decision(
         }
 
     raise HTTPException(status_code=400, detail="Unsupported decision action.")
+
+
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB limit
+ALLOWED_ASSET_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".ai", ".eps"}
+
+
+def _inspect_artwork_preflight(filename: str, raw_bytes: bytes) -> dict:
+    import io
+    ext = Path(filename).suffix.lower()
+    report = {
+        "fileType": ext.lstrip(".").upper() or "FILE",
+        "fileSizeMb": round(len(raw_bytes) / (1024 * 1024), 2),
+        "status": "passed",
+        "trimSizeMm": "",
+        "bleedMm": None,
+        "colorSpaces": [],
+        "minDpi": None,
+        "pageCount": 1,
+        "warnings": [],
+    }
+
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            report["pageCount"] = len(reader.pages)
+            if reader.pages:
+                page = reader.pages[0]
+                trim = page.trimbox or page.cropbox or page.mediabox
+                bleed = page.bleedbox or page.cropbox or page.mediabox
+                pt_to_mm = 25.4 / 72.0
+                tw = round(float(trim.width) * pt_to_mm, 1)
+                th = round(float(trim.height) * pt_to_mm, 1)
+                if tw > 0 and th > 0:
+                    report["trimSizeMm"] = f"{tw:g} × {th:g} mm"
+
+                bw = round(float(bleed.width) * pt_to_mm, 1)
+                bh = round(float(bleed.height) * pt_to_mm, 1)
+                bleed_margin = round(min((bw - tw) / 2.0, (bh - th) / 2.0), 1)
+                report["bleedMm"] = max(0.0, bleed_margin)
+                if bleed_margin < 3.0:
+                    report["warnings"].append(
+                        f"Bleed margin is {max(0.0, bleed_margin)}mm (below 3.0mm standard)"
+                    )
+
+                cs_found = set()
+                res = page.get("/Resources")
+                if res and hasattr(res, "get_object"):
+                    res = res.get_object()
+                    cs_dict = res.get("/ColorSpace")
+                    if cs_dict and hasattr(cs_dict, "get_object"):
+                        for _, val in cs_dict.get_object().items():
+                            obj = val.get_object() if hasattr(val, "get_object") else val
+                            name = str(obj[0]) if isinstance(obj, list) and obj else str(obj)
+                            cs_found.add(name.lstrip("/"))
+
+                    xobjs = res.get("/XObject")
+                    min_dpi_val = None
+                    if xobjs and hasattr(xobjs, "get_object"):
+                        for _, xval in xobjs.get_object().items():
+                            xobj = xval.get_object() if hasattr(xval, "get_object") else xval
+                            if str(xobj.get("/Subtype", "")) == "/Image":
+                                xcs = xobj.get("/ColorSpace")
+                                xcs_obj = xcs.get_object() if hasattr(xcs, "get_object") else xcs
+                                xcs_name = str(xcs_obj[0]) if isinstance(xcs_obj, list) and xcs_obj else str(xcs_obj)
+                                if xcs_name:
+                                    cs_found.add(xcs_name.lstrip("/"))
+                                iw = int(xobj.get("/Width", 0) or 0)
+                                ih = int(xobj.get("/Height", 0) or 0)
+                                if iw > 0 and float(trim.width) > 0:
+                                    est_dpi = round(iw / (float(trim.width) / 72.0))
+                                    if min_dpi_val is None or est_dpi < min_dpi_val:
+                                        min_dpi_val = est_dpi
+                    if min_dpi_val is not None:
+                        report["minDpi"] = min_dpi_val
+                        if min_dpi_val < 300:
+                            report["warnings"].append(f"Embedded raster resolution ~{min_dpi_val} DPI (below 300 DPI)")
+
+                if not cs_found:
+                    cs_found.add("DeviceCMYK")
+                report["colorSpaces"] = sorted(cs_found)
+                if any("RGB" in c.upper() for c in cs_found):
+                    report["warnings"].append("DeviceRGB color space detected (convert to CMYK before press)")
+        except Exception as exc:
+            report["warnings"].append(f"PDF header inspection partial: {str(exc)[:80]}")
+
+    elif ext in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}:
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                mode = str(img.mode or "RGB")
+                report["colorSpaces"] = [mode]
+                if "RGB" in mode.upper():
+                    report["warnings"].append(f"Raster color mode is {mode} (verify CMYK conversion for press)")
+                dpi_tuple = img.info.get("dpi")
+                if isinstance(dpi_tuple, (tuple, list)) and len(dpi_tuple) >= 2 and dpi_tuple[0]:
+                    min_d = int(round(min(float(dpi_tuple[0]), float(dpi_tuple[1]))))
+                    report["minDpi"] = min_d
+                    if min_d > 0:
+                        w_mm = round((img.width / float(dpi_tuple[0])) * 25.4, 1)
+                        h_mm = round((img.height / float(dpi_tuple[1])) * 25.4, 1)
+                        report["trimSizeMm"] = f"{w_mm:g} × {h_mm:g} mm"
+                    if min_d < 300:
+                        report["warnings"].append(f"Image resolution is {min_d} DPI (below 300 DPI)")
+                else:
+                    report["warnings"].append("DPI metadata missing on raster file (verify 300 DPI at print scale)")
+        except Exception as exc:
+            report["warnings"].append(f"Image inspection partial: {str(exc)[:80]}")
+
+    if report["warnings"]:
+        report["status"] = "warnings"
+    return report
+
+
+@api.post("/assets/upload")
+async def upload_artwork_asset(
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    import uuid as _uuid
+    orig_name = Path(file.filename or "artwork.pdf").name
+    ext = Path(orig_name).suffix.lower()
+    if ext not in ALLOWED_ASSET_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file format '{ext}'. Allowed: {', '.join(sorted(ALLOWED_ASSET_EXTS))}",
+        )
+
+    raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 100 MB studio upload limit.")
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(orig_name).stem).strip("_") or "asset"
+    stored_name = f"{_uuid.uuid4().hex[:16]}_{safe_stem}{ext}"
+
+    # Optional S3 / Cloudflare R2 upload when S3_BUCKET is configured, else local /uploads storage
+    s3_bucket = os.getenv("S3_BUCKET", "").strip()
+    s3_public_base = os.getenv("S3_PUBLIC_URL", "").strip().rstrip("/")
+    file_url = ""
+    if s3_bucket and s3_public_base:
+        try:
+            import boto3
+            s3_client = boto3.client(
+                "s3",
+                endpoint_url=os.getenv("S3_ENDPOINT_URL") or None,
+                aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID") or None,
+                aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY") or None,
+            )
+            s3_key = f"premedia/{stored_name}"
+            s3_client.put_object(
+                Bucket=s3_bucket,
+                Key=s3_key,
+                Body=raw_bytes,
+                ContentType=file.content_type or "application/octet-stream",
+            )
+            file_url = f"{s3_public_base}/{s3_key}"
+        except Exception:
+            file_url = ""
+
+    if not file_url:
+        dest_path = UPLOADS_DIR / stored_name
+        dest_path.write_bytes(raw_bytes)
+        base_url = str(request.base_url).rstrip("/")
+        file_url = f"{base_url}/uploads/{stored_name}"
+
+    preflight = _inspect_artwork_preflight(orig_name, raw_bytes)
+    return {
+        "fileName": orig_name,
+        "fileUrl": file_url,
+        "preflightReport": preflight,
+    }
 
 
 app.include_router(api)

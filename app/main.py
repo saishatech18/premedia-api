@@ -1469,4 +1469,277 @@ def allocate_next_invoice_number(
     }
 
 
+@api.post("/jobs/{job_id}/proof-link")
+def create_proof_share_link(
+    job_id: int,
+    payload: dict = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    role_slug = _get_role_slug(current_user)
+    if role_slug not in {"admin", "project_manager", "qc"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators, project managers, or QC inspectors can generate client proof links",
+        )
+    job = db.query(models.Artwork).filter(models.Artwork.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    import json as _json
+    import secrets as _secrets
+    from datetime import datetime, timedelta
+
+    payload = payload or {}
+    hours = int(payload.get("expiresInHours") or 72)
+    hours = max(1, min(hours, 24 * 30))
+    now = datetime.utcnow()
+    expires_at = now + timedelta(hours=hours)
+    token = _secrets.token_urlsafe(24)
+
+    row = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'proof_share_tokens'")
+    ).fetchone()
+    tokens_map = dict(row[0]) if row and isinstance(row[0], dict) else {}
+
+    # Revoke prior active tokens for the same job so only the newest link is active
+    for existing_tok, meta in list(tokens_map.items()):
+        if isinstance(meta, dict) and int(meta.get("jobId", 0)) == job_id and not meta.get("revoked"):
+            meta["revoked"] = True
+            meta["revokedReason"] = "superseded"
+
+    tokens_map[token] = {
+        "jobId": job_id,
+        "createdAt": now.isoformat() + "Z",
+        "expiresAt": expires_at.isoformat() + "Z",
+        "createdBy": current_user.name or current_user.email,
+        "revoked": False,
+        "usedAt": None,
+        "approvedBy": None,
+    }
+
+    db.execute(
+        text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('proof_share_tokens', CAST(:val AS jsonb), NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        """),
+        {"val": _json.dumps(tokens_map)},
+    )
+    _append_admin_audit_log(
+        db,
+        current_user,
+        "PROOF_LINK_CREATED",
+        f"Job #{job_id} ({job.project_code or job.title})",
+        f"Generated shareable client proofing link (expires in {hours}h)",
+    )
+    db.commit()
+    return {
+        "token": token,
+        "jobId": job_id,
+        "expiresAt": expires_at.isoformat() + "Z",
+        "expiresInHours": hours,
+    }
+
+
+@api.delete("/jobs/{job_id}/proof-link")
+def revoke_proof_share_link(
+    job_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    role_slug = _get_role_slug(current_user)
+    if role_slug not in {"admin", "project_manager", "qc"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators, project managers, or QC inspectors can revoke client proof links",
+        )
+    import json as _json
+    from datetime import datetime
+
+    row = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'proof_share_tokens'")
+    ).fetchone()
+    tokens_map = dict(row[0]) if row and isinstance(row[0], dict) else {}
+    changed = 0
+    for tok, meta in tokens_map.items():
+        if isinstance(meta, dict) and int(meta.get("jobId", 0)) == job_id and not meta.get("revoked"):
+            meta["revoked"] = True
+            meta["revokedAt"] = datetime.utcnow().isoformat() + "Z"
+            meta["revokedReason"] = "revoked_by_studio"
+            changed += 1
+
+    db.execute(
+        text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('proof_share_tokens', CAST(:val AS jsonb), NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        """),
+        {"val": _json.dumps(tokens_map)},
+    )
+    _append_admin_audit_log(
+        db,
+        current_user,
+        "PROOF_LINK_REVOKED",
+        f"Job #{job_id}",
+        f"Revoked {changed} active shareable proofing link(s)",
+    )
+    db.commit()
+    return {"revokedCount": changed}
+
+
+def _resolve_valid_proof_token(db: Session, token: str):
+    from datetime import datetime
+
+    row = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'proof_share_tokens'")
+    ).fetchone()
+    tokens_map = dict(row[0]) if row and isinstance(row[0], dict) else {}
+    meta = tokens_map.get(token)
+    if not isinstance(meta, dict):
+        raise HTTPException(status_code=404, detail="Invalid or unknown proofing link.")
+
+    if meta.get("usedAt"):
+        raise HTTPException(
+            status_code=410,
+            detail=f"This proof link was already signed off and locked by {meta.get('approvedBy') or 'the client'}.",
+        )
+
+    if meta.get("revoked"):
+        raise HTTPException(
+            status_code=410,
+            detail="This proofing link has been revoked or superseded by a newer revision.",
+        )
+
+    exp_str = str(meta.get("expiresAt") or "").rstrip("Z")
+    if exp_str:
+        try:
+            if datetime.utcnow() > datetime.fromisoformat(exp_str):
+                raise HTTPException(status_code=410, detail="This proofing link has expired.")
+        except ValueError:
+            pass
+
+    job_id = int(meta.get("jobId") or 0)
+    job = db.query(models.Artwork).filter(models.Artwork.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Associated artwork job not found.")
+
+    return tokens_map, meta, job
+
+
+@api.get("/public/proof/{token}")
+def get_public_proof_session(
+    token: str,
+    db: Session = Depends(get_db),
+):
+    _, meta, job = _resolve_valid_proof_token(db, token)
+    row_tpl = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'invoice_template'")
+    ).fetchone()
+    tpl = row_tpl[0] if row_tpl and isinstance(row_tpl[0], dict) else {}
+
+    serialized = serialize_artwork(job)
+    return {
+        "tokenMeta": {
+            "expiresAt": meta.get("expiresAt"),
+            "createdBy": meta.get("createdBy"),
+        },
+        "studioBranding": {
+            "studioName": tpl.get("studioName") or "PremediaHub Packaging & Reprographics",
+            "logoDataUrl": tpl.get("logoDataUrl") or "",
+        },
+        "job": {
+            "id": serialized.get("id"),
+            "title": serialized.get("title"),
+            "project_code": serialized.get("project_code"),
+            "project_name": serialized.get("project_name"),
+            "client_name": serialized.get("client_name"),
+            "sku_code": serialized.get("sku_code"),
+            "print_process": serialized.get("print_process"),
+            "color_profile": serialized.get("color_profile"),
+            "trim_size": serialized.get("trim_size"),
+            "bleed_mm": serialized.get("bleed_mm"),
+            "file_url": serialized.get("file_url"),
+            "status": serialized.get("status"),
+            "notes": serialized.get("notes"),
+            "pins": serialized.get("pins") or [],
+            "version_history": serialized.get("version_history") or [],
+        },
+    }
+
+
+@api.post("/public/proof/{token}/decision")
+def submit_public_proof_decision(
+    token: str,
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    import json as _json
+    from datetime import datetime
+
+    tokens_map, meta, job = _resolve_valid_proof_token(db, token)
+    action = str((payload or {}).get("action") or "").strip().lower()
+    approver_name = str((payload or {}).get("approverName") or "").strip()
+    approver_email = str((payload or {}).get("approverEmail") or "").strip()
+    comment = str((payload or {}).get("comment") or "").strip()
+    incoming_pins = (payload or {}).get("pins")
+
+    if isinstance(incoming_pins, list):
+        job.pins = _json.dumps(incoming_pins)
+
+    if action == "pin":
+        db.commit()
+        return {"ok": True, "pins": _json.loads(job.pins) if isinstance(job.pins, str) else (job.pins or [])}
+
+    if not approver_name:
+        raise HTTPException(status_code=400, detail="Approver full name is required.")
+
+    actor_label = f"{approver_name} ({approver_email})" if approver_email else approver_name
+    now_iso = datetime.utcnow().isoformat() + "Z"
+
+    if action == "approve":
+        job.status = "approved"
+        job.billing_status = "unbilled"
+        tag = f"[Client Approved via Share Link by {actor_label} @ {now_iso}]"
+        job.notes = f"{job.notes} | {tag}" if job.notes else tag
+
+        # Automatically expire & lock the share link immediately upon final approval
+        meta["usedAt"] = now_iso
+        meta["approvedBy"] = actor_label
+        meta["revoked"] = True
+        meta["revokedReason"] = "approved_single_use"
+        db.execute(
+            text("""
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('proof_share_tokens', CAST(:val AS jsonb), NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """),
+            {"val": _json.dumps(tokens_map)},
+        )
+        db.commit()
+        return {
+            "ok": True,
+            "locked": True,
+            "status": "approved",
+            "approvedBy": actor_label,
+            "approvedAt": now_iso,
+        }
+
+    if action == "rework":
+        if not comment:
+            raise HTTPException(status_code=400, detail="Revision instructions are required when requesting rework.")
+        job.status = "rework"
+        job.work_started_at = None
+        tag = f"[Client Rework via Share Link by {actor_label}]: {comment}"
+        job.notes = f"{job.notes} | {tag}" if job.notes else tag
+        db.commit()
+        return {
+            "ok": True,
+            "locked": False,
+            "status": "rework",
+        }
+
+    raise HTTPException(status_code=400, detail="Unsupported decision action.")
+
+
 app.include_router(api)

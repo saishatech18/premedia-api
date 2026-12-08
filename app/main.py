@@ -1322,4 +1322,72 @@ def update_rbac_matrix(
     return {"matrix": sanitized}
 
 
+@api.get("/settings/billing-master")
+def get_billing_master(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    row_clients = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'client_master'")
+    ).fetchone()
+    row_tpl = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'invoice_template'")
+    ).fetchone()
+    clients = row_clients[0] if row_clients and isinstance(row_clients[0], list) else []
+    template = row_tpl[0] if row_tpl and isinstance(row_tpl[0], dict) else None
+    return {"clients": clients, "invoiceTemplate": template}
+
+
+@api.put("/settings/billing-master")
+def update_billing_master(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    role_slug = _get_role_slug(current_user)
+    if role_slug not in {"admin", "project_manager"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators or project managers can update Client Master or Invoice Template",
+        )
+    import json as _json
+
+    if isinstance(payload.get("clients"), list):
+        db.execute(
+            text("""
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('client_master', CAST(:val AS jsonb), NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """),
+            {"val": _json.dumps(payload["clients"])},
+        )
+        _append_admin_audit_log(
+            db,
+            current_user,
+            "CLIENT_MASTER_UPDATED",
+            "Client Master & Billing Registry",
+            f"Saved {len(payload['clients'])} client master record(s)",
+        )
+
+    if isinstance(payload.get("invoiceTemplate"), dict):
+        db.execute(
+            text("""
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES ('invoice_template', CAST(:val AS jsonb), NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """),
+            {"val": _json.dumps(payload["invoiceTemplate"])},
+        )
+        _append_admin_audit_log(
+            db,
+            current_user,
+            "INVOICE_TEMPLATE_UPDATED",
+            "Studio Tax Invoice Template",
+            "Updated Studio Invoice Template, branding logo, and remittance details",
+        )
+
+    db.commit()
+    return get_billing_master(db=db, current_user=current_user)
+
+
 app.include_router(api)

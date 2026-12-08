@@ -1390,4 +1390,83 @@ def update_billing_master(
     return get_billing_master(db=db, current_user=current_user)
 
 
+def _current_indian_fy() -> str:
+    from datetime import datetime
+    now = datetime.utcnow()
+    start_yr = now.year if now.month >= 4 else now.year - 1
+    end_yr = (start_yr + 1) % 100
+    return f"{start_yr}-{end_yr:02d}"
+
+
+@api.get("/settings/next-invoice-number")
+def preview_next_invoice_number(
+    doc_type: str = "INV",
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    fy = _current_indian_fy()
+    prefix_key = "CN" if doc_type.upper() == "CN" else "INV"
+    row = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'invoice_sequence'")
+    ).fetchone()
+    seq_map = row[0] if row and isinstance(row[0], dict) else {}
+    bucket = f"{prefix_key}:{fy}"
+    next_num = int(seq_map.get(bucket, 0)) + 1
+    return {
+        "docType": prefix_key,
+        "fy": fy,
+        "sequence": next_num,
+        "invoiceNumber": f"{prefix_key}/{fy}/{next_num:04d}",
+    }
+
+
+@api.post("/settings/next-invoice-number")
+def allocate_next_invoice_number(
+    payload: dict = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(auth.get_current_user),
+):
+    role_slug = _get_role_slug(current_user)
+    if role_slug not in {"admin", "project_manager"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators or project managers can allocate invoice numbers",
+        )
+    import json as _json
+    payload = payload or {}
+    prefix_key = "CN" if str(payload.get("docType", "INV")).upper() == "CN" else "INV"
+    custom_prefix = str(payload.get("prefix") or f"{prefix_key}/{_current_indian_fy()}/").strip()
+    fy = _current_indian_fy()
+    row = db.execute(
+        text("SELECT value FROM app_settings WHERE key = 'invoice_sequence'")
+    ).fetchone()
+    seq_map = dict(row[0]) if row and isinstance(row[0], dict) else {}
+    bucket = f"{prefix_key}:{fy}"
+    next_num = int(seq_map.get(bucket, 0)) + 1
+    seq_map[bucket] = next_num
+    db.execute(
+        text("""
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ('invoice_sequence', CAST(:val AS jsonb), NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        """),
+        {"val": _json.dumps(seq_map)},
+    )
+    allocated_ref = f"{custom_prefix}{next_num:04d}" if custom_prefix.endswith(("/", "-")) else f"{custom_prefix}/{next_num:04d}"
+    _append_admin_audit_log(
+        db,
+        current_user,
+        "INVOICE_NUMBER_ALLOCATED",
+        allocated_ref,
+        f"Allocated sequential {prefix_key} reference {allocated_ref} (FY {fy})",
+    )
+    db.commit()
+    return {
+        "docType": prefix_key,
+        "fy": fy,
+        "sequence": next_num,
+        "invoiceNumber": allocated_ref,
+    }
+
+
 app.include_router(api)

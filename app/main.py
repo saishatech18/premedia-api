@@ -1927,3 +1927,188 @@ async def upload_artwork_asset(
 
 
 app.include_router(api)
+
+
+# ==============================================================================
+# PHASE 1: Packaging Brief Parser (.docx, .xlsx, .pdf)
+# ==============================================================================
+from io import BytesIO
+from fastapi import UploadFile, File, HTTPException
+
+def _extract_packaging_fields(raw_text: str, kv_map: dict) -> dict:
+    """Extract structured packaging specs from combined text and table key-value pairs."""
+    text = raw_text or ""
+    low_kv = {str(k).strip().lower(): str(v).strip() for k, v in kv_map.items() if str(k).strip() and str(v).strip()}
+
+    def find_kv(*keys):
+        for k in keys:
+            for lk, lv in low_kv.items():
+                if k in lk:
+                    return lv
+        return ""
+
+    def find_regex(pattern: str):
+        m = re.search(pattern, text, re.IGNORECASE)
+        return m.group(1).strip() if m else ""
+
+    # Pantone / Spot colors
+    pantones = sorted(set(re.findall(r"(?:Pantone|PMS)\s*[:#-]?\s*([A-Z0-9-]+(?:\s*[CU])?)", text, re.IGNORECASE)))
+
+    # Barcode (EAN-13 / UPC-A / GS1)
+    barcode = find_kv("barcode", "ean", "upc", "gtin") or find_regex(r"(?:barcode|ean|upc|gtin)\s*[:#-]?\s*(\d{8,14})")
+
+    # Dimensions / Trim size
+    dimensions = find_kv("dimension", "trim", "size", "flat size", "dieline size") or find_regex(
+        r"(\d+(?:\.\d+)?\s*[xX×]\s*\d+(?:\.\d+)?(?:\s*[xX×]\s*\d+(?:\.\d+)?)?\s*(?:mm|cm|in))"
+    )
+
+    # Net weight / volume
+    net_weight = find_kv("net wt", "net weight", "weight", "volume", "pack size") or find_regex(
+        r"(?:net\s*(?:wt|weight|vol|volume|qty)\.?\s*[:#-]?\s*)(\d+(?:\.\d+)?\s*(?:g|gm|gms|kg|ml|l|ltr|oz))"
+    )
+
+    # Packaging Type
+    packaging_type = find_kv("packaging type", "pack type", "format", "structure")
+    if not packaging_type:
+        for ptype in ("Folding Carton", "Flexible Pouch", "Stand-up Pouch", "Rigid Box", "Shrink Sleeve", "Label", "Corrugated Box", "Bottle", "Tin", "Blister"):
+            if ptype.lower() in text.lower():
+                packaging_type = ptype
+                break
+
+    # Print Process
+    print_process = find_kv("print process", "printing", "process")
+    if not print_process:
+        for proc in ("Gravure", "Flexographic", "Flexo", "Offset Litho", "Offset", "Digital", "Screen Print"):
+            if proc.lower() in text.lower():
+                print_process = proc
+                break
+
+    # Substrate / Material
+    substrate = find_kv("substrate", "material", "board", "film", "stock", "gsm")
+
+    # Dieline / Keyline ref
+    dieline_ref = find_kv("dieline", "keyline", "die line", "die-line")
+
+    # Mandatory / Regulatory copy snippets
+    mandatory_copy = find_kv("ingredient", "fssai", "allergen", "nutrition", "regulatory", "legal", "claim", "disclaimer")
+    if not mandatory_copy:
+        # Collect lines mentioning common regulatory keywords
+        hits = [
+            ln.strip() for ln in text.splitlines()
+            if any(w in ln.lower() for w in ("ingredient", "fssai", "allergen", "mfg", "expiry", "mrp", "batch", "nutrition", "store in"))
+        ]
+        mandatory_copy = " | ".join(hits[:8])
+
+    return {
+        "sku_code": find_kv("sku", "item code", "article"),
+        "title": find_kv("product name", "product", "title", "artwork name", "project"),
+        "client_name": find_kv("client", "brand", "company"),
+        "packaging_type": packaging_type or "Folding Carton",
+        "print_process": print_process or "Offset Litho",
+        "substrate": substrate,
+        "dimensions": dimensions,
+        "dieline_ref": dieline_ref,
+        "pantones": pantones,
+        "barcode": barcode,
+        "net_weight": net_weight,
+        "mandatory_copy": mandatory_copy,
+    }
+
+
+@app.post("/api/briefs/parse")
+async def parse_packaging_brief(file: UploadFile = File(...)):
+    filename = file.filename or "brief"
+    ext = Path(filename).suffix.lower()
+    if ext not in (".docx", ".xlsx", ".xls", ".csv", ".pdf"):
+        raise HTTPException(status_code=400, detail="Unsupported format. Please upload .docx, .xlsx, .csv, or .pdf.")
+
+    data = await file.read()
+    if len(data) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Brief file exceeds 25 MB limit.")
+
+    lines = []
+    kv_map = {}
+    sku_rows = []
+
+    try:
+        if ext == ".docx":
+            from docx import Document
+            doc = Document(BytesIO(data))
+            for p in doc.paragraphs:
+                txt = p.text.strip()
+                if txt:
+                    lines.append(txt)
+                    if ":" in txt:
+                        k, v = txt.split(":", 1)
+                        if len(k) < 40 and v.strip():
+                            kv_map[k.strip()] = v.strip()
+            for table in doc.tables:
+                for row in table.rows:
+                    cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+                    if len(cells) >= 2 and cells[0]:
+                        kv_map[cells[0]] = " | ".join([c for c in cells[1:] if c])
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+
+        elif ext in (".xlsx", ".xls"):
+            import openpyxl
+            wb = openpyxl.load_workbook(BytesIO(data), data_only=True)
+            for sheet in wb.worksheets:
+                rows = list(sheet.iter_rows(values_only=True))
+                if not rows:
+                    continue
+                headers = [str(h or "").strip() for h in rows[0]]
+                for r_idx, row in enumerate(rows):
+                    vals = [str(v).strip() if v is not None else "" for v in row]
+                    if not any(vals):
+                        continue
+                    lines.append(" | ".join(vals))
+                    # Key-value sheet layout (2 columns)
+                    if len(vals) >= 2 and vals[0] and r_idx > 0 and len(headers) <= 3:
+                        kv_map[vals[0]] = vals[1]
+                    # Multi-SKU table layout
+                    if r_idx > 0 and len(headers) >= 3:
+                        row_dict = {headers[i]: vals[i] for i in range(min(len(headers), len(vals))) if headers[i]}
+                        if any(row_dict.values()):
+                            sku_rows.append(row_dict)
+
+        elif ext == ".csv":
+            import csv
+            text_csv = data.decode("utf-8-sig", errors="replace")
+            reader = csv.reader(text_csv.splitlines())
+            rows = list(reader)
+            if rows:
+                headers = [h.strip() for h in rows[0]]
+                for r_idx, row in enumerate(rows):
+                    vals = [v.strip() for v in row]
+                    if any(vals):
+                        lines.append(" | ".join(vals))
+                    if r_idx > 0 and len(headers) >= 2:
+                        row_dict = {headers[i]: vals[i] for i in range(min(len(headers), len(vals))) if headers[i]}
+                        sku_rows.append(row_dict)
+
+        elif ext == ".pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(BytesIO(data))
+            for page in reader.pages:
+                ptxt = page.extract_text() or ""
+                for ln in ptxt.splitlines():
+                    if ln.strip():
+                        lines.append(ln.strip())
+                        if ":" in ln:
+                            k, v = ln.split(":", 1)
+                            if len(k) < 40 and v.strip():
+                                kv_map[k.strip()] = v.strip()
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Could not parse {ext} file: {exc}")
+
+    raw_text = "\n".join(lines)
+    specs = _extract_packaging_fields(raw_text, kv_map)
+    return {
+        "filename": filename,
+        "format": ext.lstrip("."),
+        "specs": specs,
+        "sku_count": len(sku_rows),
+        "sku_rows": sku_rows[:25],
+        "raw_preview": raw_text[:4000],
+    }

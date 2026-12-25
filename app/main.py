@@ -2187,3 +2187,130 @@ async def parse_packaging_brief(file: UploadFile = File(...)):
         "sku_rows": sku_rows[:25],
         "raw_preview": raw_text[:4000],
     }
+
+
+# ==============================================================================
+# BATCH 5B: Brief vs. Operator Artwork Diff Checker (QC)
+# ==============================================================================
+@app.post("/api/qc/compare-brief")
+async def compare_brief_with_artwork(
+    file: UploadFile = File(...),
+    brief_notes: str = "",
+):
+    """Compare structured packaging brief specs against extracted PDF artwork text."""
+    filename = file.filename or "artwork.pdf"
+    ext = Path(filename).suffix.lower()
+    if ext != ".pdf":
+        raise HTTPException(status_code=400, detail="Please upload a PDF artwork file for brief comparison.")
+
+    data = await file.read()
+    if len(data) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="PDF file exceeds 50 MB limit.")
+
+    # 1. Extract embedded text from operator's PDF
+    extracted_lines = []
+    try:
+        from pypdf import PdfReader
+        from io import BytesIO
+
+        reader = PdfReader(BytesIO(data))
+        for pg in reader.pages:
+            txt = pg.extract_text() or ""
+            for ln in txt.splitlines():
+                if ln.strip():
+                    extracted_lines.append(ln.strip())
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Could not read PDF text: {exc}")
+
+    artwork_text = "\n".join(extracted_lines)
+    artwork_low = artwork_text.lower()
+    artwork_compact = re.sub(r"\s+", "", artwork_low)
+
+    # 2. Parse structured brief tags from job notes: [Key:Value]
+    expected_items = []
+    for m in re.finditer(r"\[(Format|Substrate|Dieline|Pantones|Barcode|NetWt|MandatoryCopy):([^\]]+)\]", brief_notes or ""):
+        label = m.group(1).strip()
+        val = m.group(2).strip()
+        if not val:
+            continue
+        if label == "Pantones":
+            for p in [x.strip() for x in val.split(",") if x.strip()]:
+                expected_items.append(("Pantone", p))
+        elif label == "MandatoryCopy":
+            for chunk in [x.strip() for x in re.split(r"[|;\n]+", val) if len(x.strip()) >= 4]:
+                expected_items.append(("Mandatory Copy", chunk))
+        else:
+            expected_items.append((label, val))
+
+    # Fallback if no structured tags exist: check any key-value lines
+    if not expected_items and (brief_notes or "").strip():
+        for part in re.split(r"[|\n]+", brief_notes):
+            p = part.strip()
+            if len(p) >= 4:
+                expected_items.append(("Brief Item", p))
+
+    matched = []
+    missing = []
+    mismatched = []
+
+    for label, expected in expected_items:
+        exp_low = expected.lower().strip()
+        exp_compact = re.sub(r"\s+", "", exp_low)
+
+        if label == "Barcode":
+            digits_only = re.sub(r"\D+", "", expected)
+            if digits_only and digits_only in re.sub(r"\D+", "", artwork_text):
+                matched.append({"field": label, "expected": expected, "status": "match", "note": "Exact barcode digits found in artwork."})
+            else:
+                missing.append({"field": label, "expected": expected, "status": "missing", "note": "Barcode digits not detected as live text (verify outlined barcode visually)."})
+        elif label == "NetWt":
+            if exp_compact in artwork_compact:
+                matched.append({"field": label, "expected": expected, "status": "match", "note": "Net weight matches brief."})
+            else:
+                # Check if a different weight unit exists in artwork
+                alt = re.search(r"\b\d+(?:\.\d+)?\s*(?:g|gm|gms|kg|ml|l|ltr|oz)\b", artwork_text, re.IGNORECASE)
+                if alt:
+                    mismatched.append({
+                        "field": label,
+                        "expected": expected,
+                        "found": alt.group(0),
+                        "status": "mismatch",
+                        "note": f"Brief expects '{expected}', artwork shows '{alt.group(0)}'.",
+                    })
+                else:
+                    missing.append({"field": label, "expected": expected, "status": "missing", "note": "Net weight not detected in PDF text."})
+        else:
+            if exp_low in artwork_low or exp_compact in artwork_compact:
+                matched.append({"field": label, "expected": expected, "status": "match", "note": "Found verbatim in artwork."})
+            else:
+                # Token overlap check for partial match / typo
+                tokens = [t for t in re.split(r"\W+", exp_low) if len(t) >= 3]
+                if tokens:
+                    hits = sum(1 for t in tokens if t in artwork_low)
+                    ratio = hits / len(tokens)
+                    if ratio >= 0.5:
+                        mismatched.append({
+                            "field": label,
+                            "expected": expected,
+                            "found": f"{int(ratio * 100)}% word match",
+                            "status": "mismatch",
+                            "note": "Partial match — possible typo or wording difference.",
+                        })
+                    else:
+                        missing.append({"field": label, "expected": expected, "status": "missing", "note": "Not detected in live PDF text (may be outlined or omitted)."})
+                else:
+                    missing.append({"field": label, "expected": expected, "status": "missing", "note": "Not detected in PDF text."})
+
+    total = len(matched) + len(mismatched) + len(missing)
+    match_score = round((len(matched) / total) * 100) if total else 100
+
+    return {
+        "filename": filename,
+        "text_extracted": bool(artwork_text.strip()),
+        "match_score": match_score,
+        "total_checks": total,
+        "matched": matched,
+        "mismatched": mismatched,
+        "missing": missing,
+        "artwork_preview": artwork_text[:2500],
+    }

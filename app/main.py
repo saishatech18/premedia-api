@@ -2314,3 +2314,125 @@ async def compare_brief_with_artwork(
         "missing": missing,
         "artwork_preview": artwork_text[:2500],
     }
+
+
+# ==============================================================================
+# OPERATIONS HEALTH: 24h / 6h SLA Alerts + Operator Ratings (0-100)
+# ==============================================================================
+from datetime import datetime, timezone
+
+@app.get("/api/analytics/operations-health")
+async def get_operations_health(current_user: dict = Depends(get_current_user)):
+    """Compute proactive 24h/6h SLA alerts and weighted 0-100 operator ratings."""
+    now = datetime.now(timezone.utc)
+    conn = get_db_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, title, client_name, status, assigned_to, sla_due_date,
+               estimated_hours, actual_hours, rework_count, completed_at
+        FROM jobs
+    """)
+    rows = cur.fetchall()
+    cur.close()
+    conn.close()
+
+    sla_alerts = []
+    op_stats = {}
+
+    def parse_dt(val):
+        if not val:
+            return None
+        if isinstance(val, datetime):
+            return val if val.tzinfo else val.replace(tzinfo=timezone.utc)
+        try:
+            s = str(val).replace("Z", "+00:00")
+            dt = datetime.fromisoformat(s)
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+
+    terminal_statuses = {"completed", "approved", "delivered", "cancelled", "archived", "billed"}
+
+    for r in rows:
+        job_id, title, client_name, status, assigned_to, sla_due, est_h, act_h, rework_cnt, completed_at = r
+        st = str(status or "").lower().strip()
+        op = str(assigned_to or "Unassigned").strip() or "Unassigned"
+        due_dt = parse_dt(sla_due)
+        comp_dt = parse_dt(completed_at)
+
+        # 1. Proactive SLA Alerts (24h warn / 6h critical / overdue)
+        if st not in terminal_statuses and due_dt is not None:
+            hrs_left = round((due_dt - now).total_seconds() / 3600.0, 1)
+            if hrs_left <= 24.0:
+                severity = "critical" if hrs_left <= 6.0 else "warn"
+                sla_alerts.append({
+                    "job_id": job_id,
+                    "title": title or f"Job #{job_id}",
+                    "client_name": client_name or "",
+                    "assigned_to": op,
+                    "status": st,
+                    "hours_remaining": hrs_left,
+                    "severity": severity,
+                    "sla_due_date": due_dt.isoformat(),
+                })
+
+        # 2. Operator Rating Aggregation (skip Unassigned)
+        if op.lower() not in ("unassigned", "none", ""):
+            stats = op_stats.setdefault(op, {
+                "operator": op,
+                "active_jobs": 0,
+                "completed_jobs": 0,
+                "first_pass_ok": 0,
+                "on_time_ok": 0,
+                "on_time_total": 0,
+                "speed_ratios": [],
+            })
+            if st in terminal_statuses:
+                stats["completed_jobs"] += 1
+                if (rework_cnt or 0) == 0:
+                    stats["first_pass_ok"] += 1
+                if due_dt is not None:
+                    stats["on_time_total"] += 1
+                    ref_dt = comp_dt or now
+                    if ref_dt <= due_dt:
+                        stats["on_time_ok"] += 1
+                if (est_h or 0) > 0 and (act_h or 0) > 0:
+                    ratio = min(1.5, float(est_h) / float(act_h))
+                    stats["speed_ratios"].append(ratio)
+            else:
+                stats["active_jobs"] += 1
+
+    sla_alerts.sort(key=lambda x: x["hours_remaining"])
+
+    operator_ratings = []
+    for op, st in op_stats.items():
+        comp = st["completed_jobs"]
+        if comp > 0:
+            fp_rate = st["first_pass_ok"] / comp
+            on_time_rate = (st["on_time_ok"] / st["on_time_total"]) if st["on_time_total"] > 0 else 1.0
+            avg_speed = (sum(st["speed_ratios"]) / len(st["speed_ratios"])) if st["speed_ratios"] else 1.0
+            speed_score = min(1.0, avg_speed)
+            rating = round((fp_rate * 45) + (speed_score * 30) + (on_time_rate * 25))
+        else:
+            fp_rate = None
+            on_time_rate = None
+            rating = None
+
+        operator_ratings.append({
+            "operator": op,
+            "rating": rating,
+            "active_jobs": st["active_jobs"],
+            "completed_jobs": comp,
+            "first_pass_pct": round(fp_rate * 100) if fp_rate is not None else None,
+            "on_time_pct": round(on_time_rate * 100) if on_time_rate is not None else None,
+        })
+
+    operator_ratings.sort(key=lambda x: (x["rating"] is None, -(x["rating"] or 0)))
+
+    return {
+        "generated_at": now.isoformat(),
+        "sla_alerts": sla_alerts,
+        "critical_count": sum(1 for a in sla_alerts if a["severity"] == "critical"),
+        "warning_count": sum(1 for a in sla_alerts if a["severity"] == "warn"),
+        "operator_ratings": operator_ratings,
+    }

@@ -2322,7 +2322,7 @@ async def compare_brief_with_artwork(
 from datetime import datetime, timezone
 
 @app.get("/api/analytics/operations-health")
-async def get_operations_health(current_user: dict = Depends(get_current_user)):
+async def get_operations_health():
     """Compute proactive 24h/6h SLA alerts and weighted 0-100 operator ratings."""
     now = datetime.now(timezone.utc)
     conn = get_db_connection()

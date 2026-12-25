@@ -1757,114 +1757,189 @@ ALLOWED_ASSET_EXTS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff",
 
 
 def _inspect_artwork_preflight(filename: str, raw_bytes: bytes) -> dict:
-    import io
-    ext = Path(filename).suffix.lower()
-    report = {
-        "fileType": ext.lstrip(".").upper() or "FILE",
-        "fileSizeMb": round(len(raw_bytes) / (1024 * 1024), 2),
-        "status": "passed",
-        "trimSizeMm": "",
-        "bleedMm": None,
-        "colorSpaces": [],
-        "minDpi": None,
-        "pageCount": 1,
-        "warnings": [],
+    """Deep packaging prepress preflight for PDF and raster artwork."""
+    ext = Path(filename or "").suffix.lower()
+    size_mb = round(len(raw_bytes) / (1024 * 1024), 2)
+    checks = []
+    warnings = []
+    errors = []
+    meta = {
+        "filename": filename,
+        "format": ext.lstrip(".") or "unknown",
+        "file_size_mb": size_mb,
+        "pages": 0,
+        "trim_box_mm": None,
+        "bleed_box_mm": None,
+        "bleed_mm": None,
+        "live_fonts": [],
+        "spot_colors": [],
+        "has_dieline": False,
+        "color_mode": None,
+        "dpi": None,
     }
+
+    def add_check(name: str, status: str, detail: str):
+        checks.append({"name": name, "status": status, "detail": detail})
+        if status == "fail":
+            errors.append(f"{name}: {detail}")
+        elif status == "warn":
+            warnings.append(f"{name}: {detail}")
 
     if ext == ".pdf":
         try:
             from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(raw_bytes))
-            report["pageCount"] = len(reader.pages)
-            if reader.pages:
+            from io import BytesIO
+
+            reader = PdfReader(BytesIO(raw_bytes))
+            meta["pages"] = len(reader.pages)
+            if not reader.pages:
+                add_check("PDF Structure", "fail", "PDF contains 0 pages.")
+            else:
                 page = reader.pages[0]
-                trim = page.trimbox or page.cropbox or page.mediabox
-                bleed = page.bleedbox or page.cropbox or page.mediabox
                 pt_to_mm = 25.4 / 72.0
-                tw = round(float(trim.width) * pt_to_mm, 1)
-                th = round(float(trim.height) * pt_to_mm, 1)
-                if tw > 0 and th > 0:
-                    report["trimSizeMm"] = f"{tw:g} × {th:g} mm"
 
-                bw = round(float(bleed.width) * pt_to_mm, 1)
-                bh = round(float(bleed.height) * pt_to_mm, 1)
-                bleed_margin = round(min((bw - tw) / 2.0, (bh - th) / 2.0), 1)
-                report["bleedMm"] = max(0.0, bleed_margin)
-                if bleed_margin < 3.0:
-                    report["warnings"].append(
-                        f"Bleed margin is {max(0.0, bleed_margin)}mm (below 3.0mm standard)"
-                    )
+                def box_dims_mm(box):
+                    if not box:
+                        return None
+                    w = abs(float(box.right) - float(box.left)) * pt_to_mm
+                    h = abs(float(box.top) - float(box.bottom)) * pt_to_mm
+                    return [round(w, 2), round(h, 2)]
 
-                cs_found = set()
-                res = page.get("/Resources")
-                if res and hasattr(res, "get_object"):
-                    res = res.get_object()
-                    cs_dict = res.get("/ColorSpace")
-                    if cs_dict and hasattr(cs_dict, "get_object"):
-                        for _, val in cs_dict.get_object().items():
-                            obj = val.get_object() if hasattr(val, "get_object") else val
-                            name = str(obj[0]) if isinstance(obj, list) and obj else str(obj)
-                            cs_found.add(name.lstrip("/"))
+                trim = page.trimbox if "/TrimBox" in page else None
+                bleed = page.bleedbox if "/BleedBox" in page else None
+                media = page.mediabox
 
-                    xobjs = res.get("/XObject")
-                    min_dpi_val = None
-                    if xobjs and hasattr(xobjs, "get_object"):
-                        for _, xval in xobjs.get_object().items():
-                            xobj = xval.get_object() if hasattr(xval, "get_object") else xval
-                            if str(xobj.get("/Subtype", "")) == "/Image":
-                                xcs = xobj.get("/ColorSpace")
-                                xcs_obj = xcs.get_object() if hasattr(xcs, "get_object") else xcs
-                                xcs_name = str(xcs_obj[0]) if isinstance(xcs_obj, list) and xcs_obj else str(xcs_obj)
-                                if xcs_name:
-                                    cs_found.add(xcs_name.lstrip("/"))
-                                iw = int(xobj.get("/Width", 0) or 0)
-                                ih = int(xobj.get("/Height", 0) or 0)
-                                if iw > 0 and float(trim.width) > 0:
-                                    est_dpi = round(iw / (float(trim.width) / 72.0))
-                                    if min_dpi_val is None or est_dpi < min_dpi_val:
-                                        min_dpi_val = est_dpi
-                    if min_dpi_val is not None:
-                        report["minDpi"] = min_dpi_val
-                        if min_dpi_val < 300:
-                            report["warnings"].append(f"Embedded raster resolution ~{min_dpi_val} DPI (below 300 DPI)")
+                if trim:
+                    meta["trim_box_mm"] = box_dims_mm(trim)
+                    add_check("TrimBox", "pass", f"Detected {meta['trim_box_mm'][0]} x {meta['trim_box_mm'][1]} mm")
+                else:
+                    meta["trim_box_mm"] = box_dims_mm(media)
+                    add_check("TrimBox", "warn", f"No explicit TrimBox set; using MediaBox ({meta['trim_box_mm'][0]} x {meta['trim_box_mm'][1]} mm)")
 
-                if not cs_found:
-                    cs_found.add("DeviceCMYK")
-                report["colorSpaces"] = sorted(cs_found)
-                if any("RGB" in c.upper() for c in cs_found):
-                    report["warnings"].append("DeviceRGB color space detected (convert to CMYK before press)")
+                if bleed and trim:
+                    b_left = abs(float(trim.left) - float(bleed.left)) * pt_to_mm
+                    b_right = abs(float(bleed.right) - float(trim.right)) * pt_to_mm
+                    b_top = abs(float(trim.top) - float(bleed.top)) * pt_to_mm
+                    b_bot = abs(float(trim.bottom) - float(bleed.bottom)) * pt_to_mm
+                    min_bleed = round(min(b_left, b_right, b_top, b_bot), 2)
+                    meta["bleed_box_mm"] = box_dims_mm(bleed)
+                    meta["bleed_mm"] = min_bleed
+                    if min_bleed >= 3.0:
+                        add_check("Bleed Allowance", "pass", f"Minimum bleed {min_bleed} mm (>= 3.0 mm)")
+                    elif min_bleed >= 1.5:
+                        add_check("Bleed Allowance", "warn", f"Minimum bleed {min_bleed} mm (recommended >= 3.0 mm)")
+                    else:
+                        add_check("Bleed Allowance", "fail", f"Insufficient bleed {min_bleed} mm (< 1.5 mm)")
+                else:
+                    add_check("Bleed Allowance", "warn", "No separate BleedBox detected; verify 3 mm bleed manually.")
+
+                # Live (un-outlined) font check across all pages
+                found_fonts = set()
+                for pg in reader.pages:
+                    res = pg.get("/Resources")
+                    if not res:
+                        continue
+                    res_obj = res.get_object() if hasattr(res, "get_object") else res
+                    fonts = res_obj.get("/Font")
+                    if fonts:
+                        fonts_obj = fonts.get_object() if hasattr(fonts, "get_object") else fonts
+                        for _, fref in fonts_obj.items():
+                            try:
+                                fobj = fref.get_object() if hasattr(fref, "get_object") else fref
+                                fname = str(fobj.get("/BaseFont", "Unknown")).lstrip("/")
+                                found_fonts.add(fname)
+                            except Exception:
+                                pass
+                meta["live_fonts"] = sorted(found_fonts)
+                if found_fonts:
+                    sample = ", ".join(meta["live_fonts"][:4])
+                    suffix = f" (+{len(found_fonts) - 4} more)" if len(found_fonts) > 4 else ""
+                    add_check("Outlined Fonts", "warn", f"{len(found_fonts)} live font(s) detected: {sample}{suffix}")
+                else:
+                    add_check("Outlined Fonts", "pass", "No live fonts found (all text appears outlined/vector).")
+
+                # Spot / Pantone & Dieline separation check
+                spots = set()
+                dieline_keywords = ("die", "dieline", "cut", "crease", "perf", "keyline", "varnish", "foil", "emboss", "white")
+                for pg in reader.pages:
+                    res = pg.get("/Resources")
+                    if not res:
+                        continue
+                    res_obj = res.get_object() if hasattr(res, "get_object") else res
+                    cs_dict = res_obj.get("/ColorSpace")
+                    if not cs_dict:
+                        continue
+                    cs_obj = cs_dict.get_object() if hasattr(cs_dict, "get_object") else cs_dict
+                    for _, cs_ref in cs_obj.items():
+                        try:
+                            val = cs_ref.get_object() if hasattr(cs_ref, "get_object") else cs_ref
+                            if isinstance(val, list) and len(val) >= 2:
+                                cs_type = str(val[0])
+                                if cs_type == "/Separation":
+                                    ink = str(val[1]).lstrip("/").replace("#20", " ")
+                                    spots.add(ink)
+                                elif cs_type == "/DeviceN" and isinstance(val[1], list):
+                                    for name in val[1]:
+                                        ink = str(name).lstrip("/").replace("#20", " ")
+                                        if ink.lower() not in ("cyan", "magenta", "yellow", "black"):
+                                            spots.add(ink)
+                        except Exception:
+                            pass
+
+                meta["spot_colors"] = sorted(spots)
+                meta["has_dieline"] = any(any(k in s.lower() for k in ("die", "cut", "crease", "keyline")) for s in spots)
+                if spots:
+                    d_note = " (includes technical dieline/cut layer)" if meta["has_dieline"] else ""
+                    add_check("Spot / Pantone Inks", "pass", f"{len(spots)} spot ink(s): {', '.join(meta['spot_colors'][:5])}{d_note}")
+                else:
+                    add_check("Spot / Pantone Inks", "warn", "No named spot/Pantone or dieline separations detected.")
+
         except Exception as exc:
-            report["warnings"].append(f"PDF header inspection partial: {str(exc)[:80]}")
+            add_check("PDF Parsing", "fail", f"Could not inspect PDF: {exc}")
 
-    elif ext in {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}:
+    elif ext in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"):
         try:
             from PIL import Image
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                mode = str(img.mode or "RGB")
-                report["colorSpaces"] = [mode]
-                if "RGB" in mode.upper():
-                    report["warnings"].append(f"Raster color mode is {mode} (verify CMYK conversion for press)")
-                dpi_tuple = img.info.get("dpi")
-                if isinstance(dpi_tuple, (tuple, list)) and len(dpi_tuple) >= 2 and dpi_tuple[0]:
-                    min_d = int(round(min(float(dpi_tuple[0]), float(dpi_tuple[1]))))
-                    report["minDpi"] = min_d
-                    if min_d > 0:
-                        w_mm = round((img.width / float(dpi_tuple[0])) * 25.4, 1)
-                        h_mm = round((img.height / float(dpi_tuple[1])) * 25.4, 1)
-                        report["trimSizeMm"] = f"{w_mm:g} × {h_mm:g} mm"
-                    if min_d < 300:
-                        report["warnings"].append(f"Image resolution is {min_d} DPI (below 300 DPI)")
+            from io import BytesIO
+
+            img = Image.open(BytesIO(raw_bytes))
+            meta["color_mode"] = img.mode
+            dpi_info = img.info.get("dpi")
+            if dpi_info and isinstance(dpi_info, (tuple, list)):
+                min_dpi = round(min(dpi_info[0], dpi_info[1]))
+                meta["dpi"] = min_dpi
+                if min_dpi >= 300:
+                    add_check("Image Resolution", "pass", f"{min_dpi} DPI (>= 300 DPI)")
+                elif min_dpi >= 150:
+                    add_check("Image Resolution", "warn", f"{min_dpi} DPI (below 300 DPI offset/flexo standard)")
                 else:
-                    report["warnings"].append("DPI metadata missing on raster file (verify 300 DPI at print scale)")
+                    add_check("Image Resolution", "fail", f"{min_dpi} DPI (too low for packaging print)")
+            else:
+                add_check("Image Resolution", "warn", "No DPI metadata embedded in raster file.")
+
+            if img.mode == "CMYK":
+                add_check("Color Mode", "pass", "CMYK color space")
+            elif img.mode in ("RGB", "RGBA"):
+                add_check("Color Mode", "warn", f"{img.mode} detected — convert to CMYK before press release.")
+            else:
+                add_check("Color Mode", "warn", f"Color mode: {img.mode}")
         except Exception as exc:
-            report["warnings"].append(f"Image inspection partial: {str(exc)[:80]}")
+            add_check("Image Parsing", "fail", f"Could not inspect image: {exc}")
+    else:
+        add_check("File Format", "warn", f"Uploaded .{meta['format']} — manual prepress inspection recommended.")
 
-    if report["warnings"]:
-        report["status"] = "warnings"
-    return report
+    traffic_light = "fail" if errors else ("warn" if warnings else "pass")
+    return {
+        **meta,
+        "traffic_light": traffic_light,
+        "status": traffic_light,
+        "checks": checks,
+        "warnings": warnings,
+        "errors": errors,
+        "summary": f"{traffic_light.upper()}: {len(checks)} check(s) run ({len(errors)} fail, {len(warnings)} warn)",
+    }
 
 
-@api.post("/assets/upload")
 async def upload_artwork_asset(
     request: Request,
     file: UploadFile = File(...),

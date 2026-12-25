@@ -2436,8 +2436,8 @@ def get_operations_health(db: Session = Depends(get_db)):
 # ==============================================================================
 # PM-ONLY ON HOLD TOGGLE (External Blockers Only — Protects SLA & Ratings)
 # ==============================================================================
-@api.post(
-    "/jobs/{job_id}/hold",
+@app.post(
+    "/api/jobs/{job_id}/hold",
     dependencies=[Depends(require_roles("admin", "project_manager"))],
 )
 def toggle_job_hold(job_id: int, payload: dict, db: Session = Depends(get_db)):

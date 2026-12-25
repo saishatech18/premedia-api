@@ -2356,7 +2356,9 @@ def get_operations_health(db: Session = Depends(get_db)):
         rework_cnt = d.get("rework_count") or d.get("reworkCount") or getattr(j, "rework_count", 0) or 0
 
         # 1. Proactive SLA Alerts (24h warn / 6h critical / overdue)
-        if st not in terminal_statuses and due_dt is not None:
+        raw_notes = str(d.get("notes") or getattr(j, "notes", "") or "")
+        is_on_hold = "[ON_HOLD:" in raw_notes
+        if st not in terminal_statuses and not is_on_hold and due_dt is not None:
             hrs_left = round((due_dt - now).total_seconds() / 3600.0, 1)
             if hrs_left <= 24.0:
                 severity = "critical" if hrs_left <= 6.0 else "warn"
@@ -2429,3 +2431,32 @@ def get_operations_health(db: Session = Depends(get_db)):
         "warning_count": sum(1 for a in sla_alerts if a["severity"] == "warn"),
         "operator_ratings": operator_ratings,
     }
+
+
+# ==============================================================================
+# PM-ONLY ON HOLD TOGGLE (External Blockers Only — Protects SLA & Ratings)
+# ==============================================================================
+@api.post(
+    "/jobs/{job_id}/hold",
+    dependencies=[Depends(require_roles("admin", "project_manager"))],
+)
+def toggle_job_hold(job_id: int, payload: dict, db: Session = Depends(get_db)):
+    job = db.query(models.Artwork).filter(models.Artwork.id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    hold = bool(payload.get("hold", False))
+    reason = str(payload.get("reason") or "Waiting on Client Feedback").strip()
+    existing_notes = str(job.notes or "")
+
+    # Strip any prior [ON_HOLD: ...] tag
+    cleaned_lines = [ln for ln in existing_notes.splitlines() if not ln.strip().startswith("[ON_HOLD:")]
+    if hold:
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        cleaned_lines.append(f"[ON_HOLD: {reason} | set {stamp}]")
+
+    job.notes = "\n".join(ln for ln in cleaned_lines if ln.strip() or ln == "").strip()
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return _serialize_job(job)

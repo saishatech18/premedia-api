@@ -2319,22 +2319,11 @@ async def compare_brief_with_artwork(
 # ==============================================================================
 # OPERATIONS HEALTH: 24h / 6h SLA Alerts + Operator Ratings (0-100)
 # ==============================================================================
-from datetime import datetime, timezone
-
 @app.get("/api/analytics/operations-health")
-async def get_operations_health():
+def get_operations_health(db: Session = Depends(get_db)):
     """Compute proactive 24h/6h SLA alerts and weighted 0-100 operator ratings."""
     now = datetime.now(timezone.utc)
-    conn = get_db_connection()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT id, title, client_name, status, assigned_to, sla_due_date,
-               estimated_hours, actual_hours, rework_count, completed_at
-        FROM jobs
-    """)
-    rows = cur.fetchall()
-    cur.close()
-    conn.close()
+    jobs = db.query(models.Artwork).all()
 
     sla_alerts = []
     op_stats = {}
@@ -2353,12 +2342,18 @@ async def get_operations_health():
 
     terminal_statuses = {"completed", "approved", "delivered", "cancelled", "archived", "billed"}
 
-    for r in rows:
-        job_id, title, client_name, status, assigned_to, sla_due, est_h, act_h, rework_cnt, completed_at = r
-        st = str(status or "").lower().strip()
-        op = str(assigned_to or "Unassigned").strip() or "Unassigned"
-        due_dt = parse_dt(sla_due)
-        comp_dt = parse_dt(completed_at)
+    for j in jobs:
+        d = _serialize_job(j) if callable(globals().get("_serialize_job")) else {}
+        job_id = d.get("id") or getattr(j, "id", None)
+        title = d.get("title") or getattr(j, "title", None) or f"Job #{job_id}"
+        client_name = d.get("client_name") or d.get("clientName") or getattr(j, "client_name", "") or ""
+        st = str(d.get("status") or getattr(j, "status", "") or "").lower().strip()
+        op = str(d.get("assigned_to") or d.get("assignedTo") or getattr(j, "assigned_to", "") or "Unassigned").strip() or "Unassigned"
+        due_dt = parse_dt(d.get("sla_due_date") or d.get("slaDueDate") or getattr(j, "sla_due_date", None))
+        comp_dt = parse_dt(d.get("completed_at") or d.get("completedAt") or getattr(j, "completed_at", None))
+        est_h = d.get("estimated_hours") or d.get("estimatedHours") or getattr(j, "estimated_hours", 0) or 0
+        act_h = d.get("actual_hours") or d.get("actualHours") or getattr(j, "actual_hours", 0) or 0
+        rework_cnt = d.get("rework_count") or d.get("reworkCount") or getattr(j, "rework_count", 0) or 0
 
         # 1. Proactive SLA Alerts (24h warn / 6h critical / overdue)
         if st not in terminal_statuses and due_dt is not None:
@@ -2367,8 +2362,8 @@ async def get_operations_health():
                 severity = "critical" if hrs_left <= 6.0 else "warn"
                 sla_alerts.append({
                     "job_id": job_id,
-                    "title": title or f"Job #{job_id}",
-                    "client_name": client_name or "",
+                    "title": title,
+                    "client_name": client_name,
                     "assigned_to": op,
                     "status": st,
                     "hours_remaining": hrs_left,
@@ -2389,16 +2384,15 @@ async def get_operations_health():
             })
             if st in terminal_statuses:
                 stats["completed_jobs"] += 1
-                if (rework_cnt or 0) == 0:
+                if int(rework_cnt or 0) == 0:
                     stats["first_pass_ok"] += 1
                 if due_dt is not None:
                     stats["on_time_total"] += 1
                     ref_dt = comp_dt or now
                     if ref_dt <= due_dt:
                         stats["on_time_ok"] += 1
-                if (est_h or 0) > 0 and (act_h or 0) > 0:
-                    ratio = min(1.5, float(est_h) / float(act_h))
-                    stats["speed_ratios"].append(ratio)
+                if float(est_h or 0) > 0 and float(act_h or 0) > 0:
+                    stats["speed_ratios"].append(min(1.5, float(est_h) / float(act_h)))
             else:
                 stats["active_jobs"] += 1
 
@@ -2411,8 +2405,7 @@ async def get_operations_health():
             fp_rate = st["first_pass_ok"] / comp
             on_time_rate = (st["on_time_ok"] / st["on_time_total"]) if st["on_time_total"] > 0 else 1.0
             avg_speed = (sum(st["speed_ratios"]) / len(st["speed_ratios"])) if st["speed_ratios"] else 1.0
-            speed_score = min(1.0, avg_speed)
-            rating = round((fp_rate * 45) + (speed_score * 30) + (on_time_rate * 25))
+            rating = round((fp_rate * 45) + (min(1.0, avg_speed) * 30) + (on_time_rate * 25))
         else:
             fp_rate = None
             on_time_rate = None
